@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ===================================================================
-#  Instagram Compressing Worker Bot  —  v2.0
+#  Instagram Compressing Worker Bot
 #  Rewritten with: dynamic Mongo-backed config, InstaData DB schema,
 #  smart per-stream FFmpeg logic, hardware-accel fallback chain,
 #  adaptive CRF, retry + deep error diagnostics, inline admin panel,
