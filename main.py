@@ -5,7 +5,7 @@
 #  smart per-stream FFmpeg logic, hardware-accel fallback chain,
 #  adaptive CRF, retry + deep error diagnostics, inline admin panel,
 #  strict FIFO queue with immediate cleanup, and a watermark engine.
-# ===================================================================
+# =================================================================
 #
 # NOTE ON DB ASSUMPTIONS
 # -----------------------------------------------------------------
