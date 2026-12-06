@@ -1,30 +1,8 @@
-
-# ===================================================================
-#  Instagram Compressing Worker Bot 2.9 next version 3.0 latest advanced you make
-#  Rewritten with: dynamic Mongo-backed config, InstaData DB schema,
-#  smart per-stream FFmpeg logic, hardware-accel fallback chain,
-#  adaptive CRF, retry + deep error diagnostics, inline admin panel,
-#  strict FIFO queue with immediate cleanup, and a watermark engine.
-# =================================================================
-#
-# NOTE ON DB ASSUMPTIONS
-# -----------------------------------------------------------------
-# The exact schema of the Main Bot was not provided to me, only the
-# database name ("InstaData"), the task_id format
-# ("7967568506_9759" -> "<user_id>_<random>") and the status values
-# you listed ("pending_conversion" is inferred as the initial state
-# because your original code checked for it; "converting",
-# "converted", "failed" were given explicitly). I kept the
-# collection name `tasks` from your original code since nothing
-# contradicted it, and I added a `settings` collection for the
-# dynamic config. If your Main Bot uses different collection/field
-# names, they are ALL isolated in the "DATABASE LAYER" section below
-# — change them there and nothing else needs to move.
-# ===================================================================
-
+# main.py
 import os
 import sys
 import re
+import gc
 import json
 import time
 import shutil
@@ -36,60 +14,40 @@ import signal
 import uuid
 from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from logging.handlers import RotatingFileHandler
 from typing import Optional, Dict, Any, List, Tuple
 
-# --- Environment bootstrap -----------------------------------------
 from dotenv import load_dotenv
 load_dotenv()
 
-# --- MongoDB ---------------------------------------------------------
 from pymongo import MongoClient, ReturnDocument
-from pymongo.errors import PyMongoError
 
-# --- Pyrogram (Telegram) ---------------------------------------------
-from pyrogram import Client, filters, enums
+from pyrogram import Client, filters
 from pyrogram.errors import FloodWait, MessageNotModified, RPCError
 from pyrogram.types import (
-    InputMediaVideo,
-    InputMediaPhoto,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     CallbackQuery,
     Message,
 )
 
-# --- System utilities --------------------------------------------------
 import psutil
 
-# ===================================================================
-# ============================ LOGGING ==============================
-# ===================================================================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler("bot.log"),
+        RotatingFileHandler("bot.log", maxBytes=2 * 1024 * 1024, backupCount=1, encoding="utf-8"),
     ],
 )
 logger = logging.getLogger("BotWorker")
 
-# ===================================================================
-# ================ BOOTSTRAP ENV VARIABLES (MINIMAL SET) ============
-# ===================================================================
-# Only the credentials required to physically connect to Telegram and
-# MongoDB live in the environment. Everything else (admin ids, worker
-# channel, log channel, ffmpeg behaviour, watermark, retry counts...)
-# is stored in MongoDB and can be changed live with bot commands, so
-# losing the host's env vars again can never brick the bot's config.
 API_ID_STR = os.getenv("TELEGRAM_API_ID")
 API_HASH = os.getenv("TELEGRAM_API_HASH")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 MONGO_URI = os.getenv("MONGO_DB")
 
-# These are OPTIONAL bootstrap seeds. They are only used ONCE, to
-# pre-populate the `settings` document the very first time the bot
-# runs against a fresh database. After that, the database always wins.
 SEED_ADMIN_ID = os.getenv("ADMIN_ID")
 SEED_WORKER_CHANNEL_ID = os.getenv("WORKER_CHANNEL_ID")
 SEED_LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID")
@@ -103,86 +61,135 @@ if not all([API_ID_STR, API_HASH, BOT_TOKEN, MONGO_URI]):
     sys.exit(1)
 
 API_ID = int(API_ID_STR)
-WORKER_INSTANCE_ID = uuid.uuid4().hex[:8]  # identifies this process for locking/logs
+WORKER_INSTANCE_ID = uuid.uuid4().hex[:8]
+WORK_ROOT = os.path.abspath(os.getenv("WORKER_TMP_DIR", "worker_tmp"))
+HEALTH_PORT = int(os.getenv("PORT", "8080"))
 logger.info(f"Running in DEDICATED WORKER mode. Instance ID: {WORKER_INSTANCE_ID}")
 
-# ===================================================================
-# ========================= DATABASE LAYER ===========================
-# ===================================================================
-# Everything schema-specific lives here. If the Main Bot's real field
-# names differ, this is the only place you should need to touch.
-
 DB_NAME = "InstaData"
-TASKS_COLLECTION = "tasks"
+TASKS_COLLECTION = "conversion_tasks"
 SETTINGS_COLLECTION = "settings"
 SETTINGS_DOC_ID = "worker_config"
 
 STATUS_PENDING = "pending_conversion"
 STATUS_CONVERTING = "converting"
 STATUS_CONVERTED = "converted"
+STATUS_READY = "converted_ready"
 STATUS_FAILED = "failed"
+STATUS_CANCELLED = "cancelled"
+STATUS_EXPIRED = "expired"
+
+TASK_ID_RE = re.compile(r"^((?:man|auto)_[0-9a-f]{32})$")
 
 mongo: Optional[MongoClient] = None
 db = None
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_task_id(text: Optional[str]) -> Optional[str]:
+    match = TASK_ID_RE.match((text or "").strip())
+    return match.group(1) if match else None
+
+
+def done_text(task_id: str) -> str:
+    return f"done_{task_id}"
 
 
 def db_get_task(task_id: str) -> Optional[dict]:
     return db[TASKS_COLLECTION].find_one({"_id": task_id})
 
 
+def db_get_task_status(task_id: str) -> Optional[str]:
+    doc = db[TASKS_COLLECTION].find_one({"_id": task_id}, {"status": 1})
+    return doc.get("status") if doc else None
+
+
 def db_claim_task(task_id: str) -> Optional[dict]:
-    """
-    Atomically claims a task: only succeeds if the task is still
-    'pending_conversion'. This makes it safe to run more than one
-    worker instance against the same database — two workers can never
-    both grab the same task, since Mongo's find_one_and_update is
-    atomic at the document level. Returns the ORIGINAL document if the
-    claim succeeded, or None if someone/something already claimed it.
-    """
+    now = utcnow()
     return db[TASKS_COLLECTION].find_one_and_update(
         {"_id": task_id, "status": STATUS_PENDING},
         {
             "$set": {
                 "status": STATUS_CONVERTING,
-                "worker_id": WORKER_INSTANCE_ID,
-                "started_at": datetime.now(timezone.utc),
+                "claimed_by": WORKER_INSTANCE_ID,
+                "claimed_at": now,
+                "updated_at": now,
             }
         },
-        return_document=ReturnDocument.BEFORE,
+        return_document=ReturnDocument.AFTER,
     )
 
 
-def db_update_task(task_id: str, **fields):
-    fields["updated_at"] = datetime.now(timezone.utc)
-    db[TASKS_COLLECTION].update_one({"_id": task_id}, {"$set": fields})
+def db_mark_converted(task_id: str, sent_msg_id: int, was_converted: bool) -> bool:
+    now = utcnow()
+    doc = db[TASKS_COLLECTION].find_one_and_update(
+        {"_id": task_id, "status": STATUS_CONVERTING},
+        {
+            "$set": {
+                "status": STATUS_CONVERTED,
+                "sent_msg_id": int(sent_msg_id),
+                "converted_at": now,
+                "was_converted": bool(was_converted),
+                "updated_at": now,
+            }
+        },
+        return_document=ReturnDocument.AFTER,
+    )
+    return doc is not None
 
 
-def db_find_stuck_tasks(older_than_minutes: int = 10) -> List[dict]:
-    """Tasks left in 'converting' from a previous process that crashed/restarted."""
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=older_than_minutes)
+def db_fail_task(task_id: str, err: Any) -> bool:
+    doc = db[TASKS_COLLECTION].find_one_and_update(
+        {"_id": task_id, "status": {"$in": [STATUS_CONVERTING, STATUS_PENDING]}},
+        {"$set": {"status": STATUS_FAILED, "error": str(err)[:200], "updated_at": utcnow()}},
+        return_document=ReturnDocument.AFTER,
+    )
+    return doc is not None
+
+
+def db_find_pending_tasks(limit: int = 20) -> List[dict]:
+    cursor = (
+        db[TASKS_COLLECTION]
+        .find(
+            {"status": STATUS_PENDING, "worker_msg_id": {"$ne": None}},
+            {"_id": 1, "worker_msg_id": 1},
+        )
+        .sort("requested_at", 1)
+        .limit(limit)
+    )
+    return list(cursor)
+
+
+def db_find_stuck_tasks(older_than_minutes: int = 30) -> List[dict]:
+    cutoff = utcnow() - timedelta(minutes=older_than_minutes)
     return list(
         db[TASKS_COLLECTION].find(
-            {"status": STATUS_CONVERTING, "started_at": {"$lt": cutoff}}
+            {
+                "status": STATUS_CONVERTING,
+                "claimed_at": {"$lt": cutoff},
+                "claimed_by": {"$ne": WORKER_INSTANCE_ID},
+            }
         )
     )
 
 
 def db_task_stats() -> Dict[str, int]:
     stats = {}
-    for status in (STATUS_PENDING, STATUS_CONVERTING, STATUS_CONVERTED, STATUS_FAILED):
+    for status in (
+        STATUS_PENDING, STATUS_CONVERTING, STATUS_CONVERTED,
+        STATUS_READY, STATUS_FAILED, STATUS_CANCELLED, STATUS_EXPIRED,
+    ):
         stats[status] = db[TASKS_COLLECTION].count_documents({"status": status})
     return stats
 
 
 def db_task_ids_by_status(status: str, limit: int = 30) -> List[str]:
-    """NEW FEATURE #2 support: actual task_ids for a given status, not just a count."""
     cursor = db[TASKS_COLLECTION].find({"status": status}, {"_id": 1}).limit(limit)
     return [doc["_id"] for doc in cursor]
 
-
-# ===================================================================
-# ===================== DYNAMIC CONFIG (MongoDB) =====================
-# ===================================================================
 
 DEFAULT_CONFIG = {
     "_id": SETTINGS_DOC_ID,
@@ -191,6 +198,13 @@ DEFAULT_CONFIG = {
     "log_channel_id": None,
     "max_retries": 3,
     "cleanup_immediately": True,
+    "poll_interval_seconds": 15,
+    "download_retries": 3,
+    "stuck_task_minutes": 30,
+    "limits": {
+        "max_source_mb": 2000,
+        "max_upload_mb": 2000,
+    },
     "ffmpeg": {
         "hwaccel_enabled": True,
         "preset": "medium",
@@ -198,27 +212,26 @@ DEFAULT_CONFIG = {
         "adaptive_crf": True,
         "audio_bitrate": "192k",
         "audio_sample_rate": "48000",
+        "max_width": 1080,
+        "threads": 2,
+        "timeout_seconds": 1200,
+        "add_silent_audio": True,
     },
     "watermark": {
         "enabled": False,
-        "type": "text",          # "text" or "image"
+        "type": "text",
         "text": "",
         "image_path": "",
-        "position": "bottom_right",  # top_left, top_right, bottom_left, bottom_right, center
+        "font_path": "",
+        "position": "bottom_right",
         "opacity": 0.5,
-        "scale": 0.15,            # relative to video width (image watermark only)
+        "scale": 0.15,
         "margin": 20,
     },
 }
 
 
 class ConfigManager:
-    """
-    Thin async-safe wrapper around a single MongoDB document that holds
-    every tunable setting for the bot. Values are cached in memory for
-    speed and refreshed on every write, so reads never hit the network.
-    """
-
     def __init__(self):
         self._data: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
@@ -229,8 +242,7 @@ class ConfigManager:
         )
         if doc is None:
             logger.info("No settings document found — seeding defaults into MongoDB.")
-            doc = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy, safe for Mongo
-            # Apply one-time bootstrap seeds from the environment, if present.
+            doc = json.loads(json.dumps(DEFAULT_CONFIG))
             if SEED_ADMIN_ID:
                 doc["admin_ids"] = [int(x) for x in re.split(r"[,\s]+", SEED_ADMIN_ID) if x]
             if SEED_WORKER_CHANNEL_ID:
@@ -239,9 +251,7 @@ class ConfigManager:
                 doc["log_channel_id"] = int(SEED_LOG_CHANNEL_ID)
             await asyncio.to_thread(db[SETTINGS_COLLECTION].insert_one, doc)
         else:
-            # Merge in any NEW default keys that may not exist yet in an
-            # older settings document (safe upgrade path across versions).
-            doc = self._deep_merge_defaults(doc, DEFAULT_CONFIG)
+            doc = self._deep_merge_defaults(doc, json.loads(json.dumps(DEFAULT_CONFIG)))
         self._data = doc
         logger.info("Configuration loaded from MongoDB.")
 
@@ -311,13 +321,6 @@ admin_only = filters.create(admin_filter)
 
 
 def get_effective_worker_channel_id() -> Optional[int]:
-    """
-    BUG FIX (Channel ID Mismatch): never trust only the MongoDB-stored
-    value. If the settings document has no worker_channel_id yet (fresh
-    DB, dropped field, replica lag, etc.) we transparently fall back to
-    the .env WORKER_CHANNEL_ID seed so the bot keeps listening on the
-    right channel instead of silently going deaf.
-    """
     mongo_value = config.worker_channel_id
     if mongo_value is not None:
         return mongo_value
@@ -338,31 +341,21 @@ worker_task_filter = filters.create(worker_channel_filter)
 
 
 def has_reply_filter(_, __, message: Message) -> bool:
-    """
-    BUG FIX (Pyrogram Channel Reply Bug): `filters.reply` silently fails
-    in channels because Bot-API updates for channel messages frequently
-    omit the full `reply_to_message` object even though the lightweight
-    `reply_to_message_id` scalar IS present. Checking the id directly is
-    the robust, channel-safe way to detect "this message is a reply".
-    """
     return bool(getattr(message, "reply_to_message_id", None))
 
 
 has_reply = filters.create(has_reply_filter)
 
-# ===================================================================
-# ========== NEW FEATURE #4: SMART FLOODWAIT AUTO-RECOVERY ===========
-# ===================================================================
-# Why: Pyrogram raises FloodWait whenever Telegram rate-limits a call.
-# Previously only some upload paths caught it (and download/fetch paths
-# didn't catch it at all), so a FloodWait during download/get_messages
-# would bubble straight up and fail the whole task. This wrapper makes
-# EVERY Telegram call in the download/convert/upload pipeline resilient:
-# it transparently sleeps for exactly as long as Telegram demands and
-# resumes the same call, so a rate limit never costs the user a retry.
+
+class TaskAborted(Exception):
+    pass
+
+
+class PermanentTaskError(RuntimeError):
+    pass
+
 
 async def call_with_floodwait(func, *args, _max_attempts: int = 8, **kwargs):
-    """Calls `func(*args, **kwargs)`, auto-retrying on Pyrogram FloodWait."""
     attempt = 0
     while True:
         try:
@@ -381,49 +374,106 @@ async def call_with_floodwait(func, *args, _max_attempts: int = 8, **kwargs):
             await asyncio.sleep(wait_for)
 
 
-# ===================================================================
-# ====================== FFPROBE / MEDIA ANALYSIS ====================
-# ===================================================================
-
-# Pixel formats that indicate more than 8 bits per channel.
 _TENBIT_PIXFMT_HINTS = ("10le", "10be", "12le", "12be", "p010", "yuv420p10")
+_CODEC_EFFICIENCY = {"hevc": 1.6, "vp9": 1.5, "av1": 2.0, "vp8": 1.1}
+_SAFE_H264_PROFILES = ("baseline", "constrained baseline", "main", "high")
+
+
+def _parse_fraction(value: Any) -> float:
+    try:
+        if not value:
+            return 0.0
+        text = str(value)
+        if "/" in text:
+            num, den = text.split("/", 1)
+            den_f = float(den)
+            return float(num) / den_f if den_f else 0.0
+        return float(text)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _stream_rotation(stream: dict) -> int:
+    rotation = 0
+    tags = stream.get("tags") or {}
+    try:
+        if tags.get("rotate") is not None:
+            rotation = int(float(tags["rotate"]))
+    except (TypeError, ValueError):
+        pass
+    for side in stream.get("side_data_list") or []:
+        if side.get("rotation") is not None:
+            try:
+                rotation = int(float(side["rotation"]))
+            except (TypeError, ValueError):
+                pass
+    return abs(rotation) % 360
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
 
 
 def probe_media(path: str) -> Optional[dict]:
-    """Runs ffprobe once and returns a normalized dict describing the
-    file's video and audio streams, or None if ffprobe fails outright."""
     try:
         command = [
             "ffprobe", "-v", "quiet", "-print_format", "json",
             "-show_format", "-show_streams", path,
         ]
-        result = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8")
+        result = subprocess.run(
+            command, check=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120,
+        )
         data = json.loads(result.stdout)
     except Exception as e:
         logger.error(f"ffprobe failed for '{path}': {e}")
         return None
 
+    fmt = data.get("format", {}) or {}
+    fmt_tags = fmt.get("tags") or {}
+    size_bytes = _safe_int(fmt.get("size"))
+    if not size_bytes:
+        try:
+            size_bytes = os.path.getsize(path)
+        except OSError:
+            size_bytes = 0
+
     info = {
-        "duration": float(data.get("format", {}).get("duration", 0) or 0),
-        "size_bytes": int(data.get("format", {}).get("size", 0) or 0),
+        "duration": float(fmt.get("duration", 0) or 0),
+        "size_bytes": size_bytes,
+        "format_name": str(fmt.get("format_name", "") or ""),
+        "major_brand": str(fmt_tags.get("major_brand", "") or ""),
         "video": None,
         "audio": None,
     }
     for stream in data.get("streams", []):
-        if stream.get("codec_type") == "video" and info["video"] is None:
+        codec_type = stream.get("codec_type")
+        if codec_type == "video" and info["video"] is None:
+            if (stream.get("disposition") or {}).get("attached_pic"):
+                continue
+            fps = _parse_fraction(stream.get("avg_frame_rate")) or _parse_fraction(stream.get("r_frame_rate"))
             info["video"] = {
                 "codec_name": stream.get("codec_name"),
                 "pix_fmt": stream.get("pix_fmt", "") or "",
                 "bits_per_raw_sample": stream.get("bits_per_raw_sample"),
                 "width": stream.get("width"),
                 "height": stream.get("height"),
-                "bit_rate": int(stream.get("bit_rate", 0) or 0),
+                "bit_rate": _safe_int(stream.get("bit_rate")),
+                "profile": str(stream.get("profile", "") or ""),
+                "level": _safe_int(stream.get("level")),
+                "fps": fps,
+                "rotation": _stream_rotation(stream),
             }
-        elif stream.get("codec_type") == "audio" and info["audio"] is None:
+        elif codec_type == "audio" and info["audio"] is None:
             info["audio"] = {
                 "codec_name": stream.get("codec_name"),
                 "sample_rate": stream.get("sample_rate"),
-                "bit_rate": int(stream.get("bit_rate", 0) or 0),
+                "bit_rate": _safe_int(stream.get("bit_rate")),
+                "channels": _safe_int(stream.get("channels")),
+                "profile": str(stream.get("profile", "") or ""),
             }
     return info
 
@@ -441,37 +491,83 @@ def is_10bit(video_stream: dict) -> bool:
         return False
 
 
-def video_stream_is_compatible(video_stream: dict) -> bool:
-    """Video is left untouched only if it's already H.264, 8-bit, yuv420p."""
+def display_size(video_stream: dict) -> Tuple[int, int]:
+    width = int(video_stream.get("width") or 0)
+    height = int(video_stream.get("height") or 0)
+    if int(video_stream.get("rotation") or 0) in (90, 270):
+        width, height = height, width
+    return width, height
+
+
+def container_is_mp4(probe: dict, path: str) -> bool:
+    names = str(probe.get("format_name", "")).lower().split(",")
+    if "mp4" not in names and "mov" not in names:
+        return False
+    brand = str(probe.get("major_brand", "")).strip().lower()
+    if brand:
+        return brand != "qt" and not brand.startswith("3g")
+    return os.path.splitext(path)[1].lower() in (".mp4", ".m4v")
+
+
+def video_stream_is_compatible(video_stream: dict, max_width: int = 1080) -> bool:
     if not video_stream:
-        return True  # no video stream (e.g. audio-only) -> nothing to fix
+        return True
     if is_10bit(video_stream):
         return False
     if (video_stream.get("codec_name") or "").lower() != "h264":
         return False
     if (video_stream.get("pix_fmt") or "").lower() != "yuv420p":
         return False
+    profile = (video_stream.get("profile") or "").lower()
+    if profile and profile not in _SAFE_H264_PROFILES:
+        return False
+    level = int(video_stream.get("level") or 0)
+    if level > 41:
+        return False
+    if int(video_stream.get("rotation") or 0) != 0:
+        return False
+    width, height = display_size(video_stream)
+    if width > max_width:
+        return False
+    if width % 2 or height % 2:
+        return False
+    fps = float(video_stream.get("fps") or 0)
+    if fps > 60.5 or (0 < fps < 22.9):
+        return False
     return True
 
 
 def audio_stream_is_compatible(audio_stream: dict) -> bool:
     if not audio_stream:
-        return True  # no audio track -> nothing to fix
-    return (audio_stream.get("codec_name") or "").lower() == "aac"
+        return True
+    if (audio_stream.get("codec_name") or "").lower() != "aac":
+        return False
+    profile = (audio_stream.get("profile") or "").lower()
+    if profile and profile != "lc":
+        return False
+    channels = int(audio_stream.get("channels") or 0)
+    if channels > 2:
+        return False
+    rate = _safe_int(audio_stream.get("sample_rate"))
+    if rate and rate not in (44100, 48000):
+        return False
+    return True
 
 
-# ===================================================================
-# ============ NEW FEATURE #1: HARDWARE-ACCEL FALLBACK CHAIN =========
-# ===================================================================
-# Why: software libx264 encoding is the slowest and most CPU-hungry
-# path. Most VPS/cloud hosts (and some free tiers) expose an NVENC,
-# QSV or VAAPI encoder. Probing FFmpeg's own compiled encoder list
-# ONCE at startup lets every subsequent conversion transparently use
-# the fastest encoder the host actually supports, cutting compression
-# time (and CPU cost) dramatically without any manual configuration —
-# and if a hardware attempt fails at runtime (e.g. no GPU device node
-# is actually present, which -encoders can't detect), the retry logic
-# in `fix_for_instagram_v2` automatically falls back to libx264.
+def build_video_filters(video_stream: dict, max_width: int) -> List[str]:
+    chain: List[str] = []
+    width, height = display_size(video_stream)
+    if width > max_width:
+        chain.append(f"scale={max_width}:-2:flags=lanczos")
+    elif width % 2 or height % 2:
+        chain.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    fps = float(video_stream.get("fps") or 0)
+    if fps > 60.5:
+        chain.append("fps=60")
+    elif 0 < fps < 22.9:
+        chain.append("fps=30")
+    return chain
+
 
 _HWACCEL_ENCODER_CHAIN = [
     ("h264_nvenc", "NVIDIA NVENC"),
@@ -482,12 +578,11 @@ _available_hw_encoders: List[Tuple[str, str]] = []
 
 
 def detect_hwaccel_encoders():
-    """Populates _available_hw_encoders by checking `ffmpeg -encoders` once."""
     global _available_hw_encoders
     try:
         result = subprocess.run(
             ["ffmpeg", "-hide_banner", "-encoders"],
-            check=True, capture_output=True, text=True,
+            check=True, capture_output=True, text=True, errors="replace", timeout=60,
         )
         output = result.stdout
         _available_hw_encoders = [
@@ -506,29 +601,10 @@ def detect_hwaccel_encoders():
 
 
 def encoder_chain_for_attempt(attempt: int, hwaccel_enabled: bool) -> List[str]:
-    """
-    Returns an ordered list of video encoders to try for this attempt.
-    Attempt 1 (if hwaccel enabled): [best hw encoder] -> libx264 as safety net.
-    Attempt 2+: force libx264 only — hardware issues (driver/device not
-    actually present) are the most likely cause of a first failure, so
-    we stop wasting retries on it.
-    """
     if attempt == 1 and hwaccel_enabled and _available_hw_encoders:
         return [_available_hw_encoders[0][0], "libx264"]
     return ["libx264"]
 
-
-# ===================================================================
-# ======== NEW FEATURE #2: CONTENT-AWARE ADAPTIVE CRF/BITRATE ========
-# ===================================================================
-# Why: a single fixed CRF is wrong for a huge range of source content.
-# A screen-recording at 1080p30 compresses beautifully at a high CRF,
-# but a busy, high-bitrate 4K action clip will visibly degrade at that
-# same CRF. Instead of guessing, we look at the SOURCE's own bitrate
-# and resolution and pick a CRF that preserves it proportionally —
-# giving consistently good quality across very different inputs while
-# never over-spending bits on simple content (which would blow past
-# Instagram's ~50MB budget for no visual benefit).
 
 def compute_adaptive_crf(video_stream: dict, duration: float, size_bytes: int, base_crf: int) -> int:
     if not video_stream or not duration:
@@ -538,29 +614,22 @@ def compute_adaptive_crf(video_stream: dict, duration: float, size_bytes: int, b
     height = video_stream.get("height") or 720
     pixels = width * height
 
-    # Prefer the stream's own reported bitrate; fall back to a
-    # container-level estimate (bytes*8 / duration) if unavailable.
     source_kbps = video_stream.get("bit_rate", 0) / 1000
     if source_kbps <= 0 and size_bytes and duration:
         source_kbps = (size_bytes * 8 / 1000) / duration
 
-    # Bits-per-pixel is a resolution-independent measure of source
-    # complexity/quality — a good proxy for "how much detail is here".
     bpp = (source_kbps * 1000) / pixels if pixels else 0
+    bpp *= _CODEC_EFFICIENCY.get((video_stream.get("codec_name") or "").lower(), 1.0)
 
-    if bpp >= 0.12:        # high-bitrate / high-detail source
+    if bpp >= 0.12:
         crf = base_crf - 3
-    elif bpp >= 0.06:      # typical phone-camera footage
+    elif bpp >= 0.06:
         crf = base_crf
-    else:                  # already heavily compressed / simple content
+    else:
         crf = base_crf + 3
 
-    return max(16, min(28, crf))  # keep CRF within a sane visual-quality band
+    return max(16, min(28, crf))
 
-
-# ===================================================================
-# ================= WATERMARK ENGINE (disabled by default) ===========
-# ===================================================================
 
 _POSITION_EXPR = {
     "top_left": ("{margin}", "{margin}"),
@@ -571,13 +640,16 @@ _POSITION_EXPR = {
 }
 
 
+def _escape_filter_value(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("%", "\\%")
+    )
+
+
 def build_watermark_filter(wm_config: dict) -> Optional[str]:
-    """
-    Builds an ffmpeg -vf/-filter_complex fragment for the watermark,
-    or None if disabled / misconfigured. Supports a text watermark
-    (drawtext) or an image watermark (overlay), with position, size
-    and opacity all driven by the `watermark` block in MongoDB config.
-    """
     if not wm_config.get("enabled"):
         return None
 
@@ -590,29 +662,27 @@ def build_watermark_filter(wm_config: dict) -> Optional[str]:
 
     if wm_config.get("type") == "image" and wm_config.get("image_path") and os.path.exists(wm_config["image_path"]):
         scale = float(wm_config.get("scale", 0.15))
-        # scale2ref keeps the watermark proportional to the MAIN video's width.
+        image_path = _escape_filter_value(str(wm_config["image_path"]))
         return (
-            f"movie={wm_config['image_path']}[wm];"
+            f"movie='{image_path}'[wm];"
             f"[wm]format=rgba,colorchannelmixer=aa={opacity}[wm2];"
-            f"[in][wm2]scale2ref=w=main_w*{scale}:h=ow/mdar[base][wm3];"
+            f"[wm2][in]scale2ref=w=main_w*{scale}:h=ow/a[wm3][base];"
             f"[base][wm3]overlay=x={x_expr}:y={y_expr}[out]"
         )
 
     text = (wm_config.get("text") or "").strip()
     if not text:
         return None
-    escaped = text.replace(":", "\\:").replace("'", "\\'")
+    escaped = _escape_filter_value(text)
+    font_path = str(wm_config.get("font_path") or "")
+    font_part = f"fontfile='{_escape_filter_value(font_path)}':" if font_path and os.path.exists(font_path) else ""
     return (
-        f"drawtext=text='{escaped}':fontcolor=white@{opacity}:fontsize=h*0.045:"
+        f"drawtext={font_part}text='{escaped}':fontcolor=white@{opacity}:fontsize=h*0.045:"
         f"box=1:boxcolor=black@{max(0.0, opacity - 0.2)}:boxborderw=8:"
         f"x={x_expr.replace('w-w', 'text_w').replace('W-w', 'w-text_w-0')}:"
         f"y={y_expr.replace('h-h', 'text_h').replace('H-h', 'h-text_h-0')}"
     )
 
-
-# ===================================================================
-# ==================== FFMPEG ERROR DIAGNOSTICS =======================
-# ===================================================================
 
 _ERROR_PATTERNS = [
     (r"no space left on device", "Server ran out of disk space during processing."),
@@ -635,15 +705,11 @@ def diagnose_ffmpeg_error(stderr_text: str) -> str:
     return f"Unrecognized FFmpeg error: {snippet[0][:200]}"
 
 
-# ===================================================================
-# =============== CORE CONVERSION: SMART + RETRY + FALLBACK ==========
-# ===================================================================
-
-def _run_ffmpeg(command: List[str], timeout: int = 600) -> Tuple[bool, str]:
-    """Blocking helper (always called through asyncio.to_thread)."""
+def _run_ffmpeg(command: List[str], timeout: int = 1200) -> Tuple[bool, str]:
     try:
         result = subprocess.run(
-            command, check=True, capture_output=True, text=True, timeout=timeout
+            command, check=True, capture_output=True, text=True,
+            errors="replace", timeout=timeout,
         )
         return True, result.stderr
     except subprocess.TimeoutExpired:
@@ -657,45 +723,94 @@ def _run_ffmpeg(command: List[str], timeout: int = 600) -> Tuple[bool, str]:
 def _build_ffmpeg_command(
     input_file: str,
     output_file: str,
-    video_ok: bool,
-    audio_ok: bool,
     video_encoder: str,
     crf: int,
     preset: str,
     audio_bitrate: str,
     audio_sample_rate: str,
+    encode_video: bool,
+    encode_audio: bool,
+    has_audio: bool,
+    add_silent: bool,
+    vf_chain: List[str],
     watermark_filter: Optional[str],
-    force_full_reencode: bool = False,
+    threads: int,
 ) -> List[str]:
-    cmd = ["ffmpeg", "-y", "-i", input_file]
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-nostats", "-loglevel", "error",
+        "-fflags", "+genpts", "-threads", str(threads), "-i", input_file,
+    ]
+    if add_silent:
+        cmd += ["-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate={audio_sample_rate}"]
 
-    encode_video = force_full_reencode or not video_ok or watermark_filter is not None
-    encode_audio = force_full_reencode or not audio_ok
+    filter_list = list(vf_chain) if encode_video else []
+    complex_graph = None
+    if encode_video and watermark_filter:
+        if watermark_filter.startswith("movie="):
+            pre = ",".join(filter_list) or "null"
+            complex_graph = f"[0:v:0]{pre}[vsrc];" + watermark_filter.replace("[in]", "[vsrc]")
+        else:
+            filter_list.append(watermark_filter)
+
+    if complex_graph:
+        cmd += ["-filter_complex", complex_graph, "-map", "[out]"]
+    else:
+        cmd += ["-map", "0:v:0"]
+        if filter_list:
+            cmd += ["-vf", ",".join(filter_list)]
+
+    if add_silent:
+        cmd += ["-map", "1:a:0"]
+    elif has_audio:
+        cmd += ["-map", "0:a:0"]
+    else:
+        cmd += ["-an"]
 
     if encode_video:
         cmd += ["-c:v", video_encoder]
         if video_encoder == "libx264":
-            cmd += ["-preset", preset, "-crf", str(crf)]
+            cmd += ["-preset", preset, "-crf", str(crf), "-profile:v", "high", "-level:v", "4.1"]
         elif video_encoder == "h264_nvenc":
-            cmd += ["-preset", "p5", "-cq", str(crf)]
+            cmd += ["-preset", "p5", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-profile:v", "high", "-level:v", "4.1"]
         elif video_encoder in ("h264_qsv", "h264_vaapi"):
             cmd += ["-global_quality", str(crf)]
-        cmd += ["-pix_fmt", "yuv420p"]
-        if watermark_filter:
-            if watermark_filter.startswith("movie="):
-                cmd += ["-filter_complex", watermark_filter, "-map", "[out]"]
-            else:
-                cmd += ["-vf", watermark_filter]
+        cmd += ["-pix_fmt", "yuv420p", "-threads", str(threads)]
     else:
-        cmd += ["-c:v", "copy"]
+        cmd += ["-c:v", "copy", "-avoid_negative_ts", "make_zero"]
 
-    if encode_audio:
-        cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ar", audio_sample_rate]
-    else:
+    if add_silent or (has_audio and encode_audio):
+        cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", audio_bitrate, "-ar", audio_sample_rate, "-ac", "2"]
+    elif has_audio:
         cmd += ["-c:a", "copy"]
 
-    cmd += ["-movflags", "+faststart", output_file]
+    if add_silent:
+        cmd += ["-shortest"]
+
+    cmd += [
+        "-sn", "-dn", "-map_chapters", "-1", "-max_muxing_queue_size", "1024",
+        "-movflags", "+faststart", "-f", "mp4", output_file,
+    ]
     return cmd
+
+
+def _verify_output(source_probe: dict, output_file: str) -> Tuple[Optional[dict], Optional[str]]:
+    out_probe = probe_media(output_file)
+    if out_probe is None or not out_probe.get("video"):
+        return None, "Converted output failed verification (no readable video stream)."
+    if (out_probe["video"].get("codec_name") or "").lower() != "h264":
+        return None, "Converted output failed verification (video is not H.264)."
+    if out_probe.get("audio") and (out_probe["audio"].get("codec_name") or "").lower() != "aac":
+        return None, "Converted output failed verification (audio is not AAC)."
+    if not out_probe.get("size_bytes"):
+        return None, "Converted output is empty."
+    src_duration = float(source_probe.get("duration") or 0)
+    out_duration = float(out_probe.get("duration") or 0)
+    if src_duration > 2 and out_duration < src_duration * 0.85:
+        return None, "Converted output is truncated compared with the source."
+    max_upload = int(config.get("limits.max_upload_mb", 2000)) * 1024 * 1024
+    if out_probe["size_bytes"] > max_upload:
+        return None, "Converted output exceeds the maximum upload size."
+    return out_probe, None
 
 
 async def fix_for_instagram_v2(
@@ -704,31 +819,26 @@ async def fix_for_instagram_v2(
     task_id: str,
     attempt: int,
 ) -> Tuple[str, dict]:
-    """
-    One conversion ATTEMPT. Raises RuntimeError(human_reason) on failure
-    so the retry orchestrator below can decide what to try next. Returns
-    (output_path, probe_info_used) on success.
-    """
     probe = await asyncio.to_thread(probe_media, input_file)
     if probe is None:
         raise RuntimeError("Could not analyze the source file with ffprobe (file may be corrupted).")
 
     video_stream = probe["video"]
     audio_stream = probe["audio"]
+    if video_stream is None:
+        raise RuntimeError("Source file has no video stream.")
 
-    # From attempt 2 onward we stop trusting "safe copy" for video — if
-    # the first smart attempt failed, force a real re-encode instead of
-    # trying the same copy path twice.
+    max_width = int(config.get("ffmpeg.max_width", 1080))
     force_full = attempt >= 2
-    video_ok = video_stream_is_compatible(video_stream) and not force_full
+    video_ok = video_stream_is_compatible(video_stream, max_width) and not force_full
     audio_ok = audio_stream_is_compatible(audio_stream) and not force_full
+    container_ok = container_is_mp4(probe, input_file)
+    has_audio = audio_stream is not None
+    add_silent = (not has_audio) and bool(config.get("ffmpeg.add_silent_audio", True))
 
     hwaccel_enabled = config.get("ffmpeg.hwaccel_enabled", True) and attempt == 1
     base_crf = int(config.get("ffmpeg.base_crf", 20))
     if attempt >= 3:
-        # Last-resort attempt: prioritize SUCCESS over perfect quality,
-        # use a fast safe preset and skip the watermark so nothing extra
-        # can go wrong.
         preset = "ultrafast"
         crf = max(base_crf, 23)
         watermark_filter = None
@@ -740,25 +850,51 @@ async def fix_for_instagram_v2(
             crf = base_crf
         watermark_filter = build_watermark_filter(config.get("watermark", {}))
 
-    encoders_to_try = encoder_chain_for_attempt(attempt, hwaccel_enabled)
+    encode_video = (not video_ok) or watermark_filter is not None
+    encode_audio = has_audio and not audio_ok
+    vf_chain = build_video_filters(video_stream, max_width) if encode_video else []
+    was_converted = encode_video or encode_audio or add_silent or not container_ok
+
+    encoders_to_try = encoder_chain_for_attempt(attempt, hwaccel_enabled) if encode_video else ["copy"]
+    threads = max(1, int(config.get("ffmpeg.threads", 2)))
+    timeout = max(60, int(config.get("ffmpeg.timeout_seconds", 1200)))
     last_error = "Unknown error"
 
     for encoder in encoders_to_try:
         command = _build_ffmpeg_command(
             input_file, output_file,
-            video_ok=video_ok, audio_ok=audio_ok,
             video_encoder=encoder, crf=crf, preset=preset,
             audio_bitrate=config.get("ffmpeg.audio_bitrate", "192k"),
-            audio_sample_rate=config.get("ffmpeg.audio_sample_rate", "48000"),
-            watermark_filter=watermark_filter,
-            force_full_reencode=force_full,
+            audio_sample_rate=str(config.get("ffmpeg.audio_sample_rate", "48000")),
+            encode_video=encode_video, encode_audio=encode_audio,
+            has_audio=has_audio, add_silent=add_silent,
+            vf_chain=vf_chain, watermark_filter=watermark_filter,
+            threads=threads,
         )
         logger.info(f"[{task_id}] Attempt {attempt} via {encoder}: {' '.join(command)}")
-        ok, stderr = await asyncio.to_thread(_run_ffmpeg, command)
+        ok, stderr = await asyncio.to_thread(_run_ffmpeg, command, timeout)
         if ok:
-            return output_file, {"encoder": encoder, "crf": crf, "video_ok": video_ok, "audio_ok": audio_ok}
-        last_error = diagnose_ffmpeg_error(stderr)
+            out_probe, verify_error = await asyncio.to_thread(_verify_output, probe, output_file)
+            if out_probe is not None:
+                out_video = out_probe["video"]
+                return output_file, {
+                    "encoder": encoder,
+                    "crf": crf,
+                    "video_ok": video_ok,
+                    "audio_ok": audio_ok,
+                    "container_ok": container_ok,
+                    "was_converted": was_converted,
+                    "width": int(out_video.get("width") or 0),
+                    "height": int(out_video.get("height") or 0),
+                    "duration": float(out_probe.get("duration") or 0),
+                    "size_bytes": int(out_probe.get("size_bytes") or 0),
+                }
+            last_error = verify_error or "Verification failed."
+        else:
+            last_error = diagnose_ffmpeg_error(stderr)
         logger.warning(f"[{task_id}] Encoder '{encoder}' failed: {last_error}")
+        if await asyncio.to_thread(os.path.exists, output_file):
+            await asyncio.to_thread(os.remove, output_file)
 
     raise RuntimeError(last_error)
 
@@ -767,14 +903,9 @@ async def process_video_with_retry(
     input_file: str,
     task_id: str,
     status_cb,
-) -> str:
-    """
-    Retries the whole conversion up to `max_retries` times, each attempt
-    using a progressively safer strategy (see fix_for_instagram_v2).
-    Cleans up any partial output file between failed attempts.
-    """
+) -> Tuple[str, dict]:
     max_retries = int(config.get("max_retries", 3))
-    output_file = input_file.rsplit(".", 1)[0] + "_fixed.mp4"
+    output_file = os.path.splitext(input_file)[0] + "_fixed.mp4"
     errors: List[str] = []
 
     for attempt in range(1, max_retries + 1):
@@ -782,39 +913,29 @@ async def process_video_with_retry(
             await status_cb(f"⚙️ Converting (attempt {attempt}/{max_retries})...")
             result_path, meta = await fix_for_instagram_v2(input_file, output_file, task_id, attempt)
             logger.info(f"[{task_id}] Conversion succeeded on attempt {attempt}: {meta}")
-            return result_path
+            return result_path, meta
         except RuntimeError as e:
             errors.append(f"Attempt {attempt}: {e}")
             logger.error(f"[{task_id}] Attempt {attempt} failed: {e}")
             if await asyncio.to_thread(os.path.exists, output_file):
                 await asyncio.to_thread(os.remove, output_file)
             if attempt < max_retries:
-                await asyncio.sleep(2 * attempt)  # small backoff before retrying
+                await asyncio.sleep(2 * attempt)
 
     raise RuntimeError(" | ".join(errors))
 
 
-# ===================================================================
-# ============================ GLOBAL STATE ===========================
-# ===================================================================
-
 shutdown_event = asyncio.Event()
 valid_log_channel = False
 admin_progress_messages: Dict[str, int] = {}
+progress_marks: Dict[str, int] = {}
 task_start_times: Dict[str, float] = {}
 current_task_id: Optional[str] = None
 active_process_task: Optional[asyncio.Task] = None
 
 app = Client("worker_bot_session", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
-# FIFO queue: only ONE task is ever converted at a time, guaranteeing
-# predictable CPU/RAM usage on small hosts.
 task_queue: "asyncio.Queue[dict]" = asyncio.Queue()
-
-# Mirrors task_queue's contents (task_ids only) purely for admin
-# introspection — asyncio.Queue has no public way to peek its contents,
-# and we don't want the active-queue view reaching into private
-# internals. Appended on enqueue, popped on dequeue in queue_worker().
 queued_task_ids: List[str] = []
 
 
@@ -847,9 +968,6 @@ class TaskTracker:
 
 task_tracker = TaskTracker()
 
-# ===================================================================
-# ======================= ADMIN STATUS / PROGRESS ======================
-# ===================================================================
 
 async def send_admin_status(task_id: str, text: str, edit: bool = False):
     for admin_id in config.admin_ids:
@@ -872,7 +990,11 @@ async def send_admin_status(task_id: str, text: str, edit: bool = False):
 async def admin_progress_callback(current, total, task_id, status_text):
     try:
         percentage = int(current * 100 / total) if total else 0
+        key = f"{task_id}|{status_text}"
+        if progress_marks.get(key) == percentage:
+            return
         if percentage % 10 == 0 or current == total or current == 0:
+            progress_marks[key] = percentage
             bar = "█" * int(percentage / 5) + " " * (20 - int(percentage / 5))
             await send_admin_status(task_id, f"{status_text}\n`[{bar}] {percentage}%`", edit=True)
     except Exception:
@@ -886,7 +1008,7 @@ async def update_conversion_heartbeat(task_id, status_text, stop_event: asyncio.
         try:
             await send_admin_status(task_id, f"{status_text} {spinners[i % len(spinners)]}", edit=True)
             i += 1
-            await asyncio.sleep(2)
+            await asyncio.sleep(4)
         except asyncio.CancelledError:
             break
         except Exception:
@@ -894,7 +1016,6 @@ async def update_conversion_heartbeat(task_id, status_text, stop_event: asyncio.
 
 
 async def cleanup_temp_files(paths: List[str]):
-    """Deletes files IMMEDIATELY — no delayed/scheduled cleanup, per spec."""
     for path in paths:
         if not path:
             continue
@@ -906,21 +1027,40 @@ async def cleanup_temp_files(paths: List[str]):
             logger.error(f"[CLEANUP] Could not remove '{path}': {e}")
 
 
-# ===================================================================
-# ====================== HTTP HEALTH CHECK SERVER ======================
-# ===================================================================
+async def cleanup_work_dir(path: str):
+    try:
+        if await asyncio.to_thread(os.path.isdir, path):
+            await asyncio.to_thread(shutil.rmtree, path, True)
+            logger.info(f"[CLEANUP] Removed work directory '{path}'.")
+    except Exception as e:
+        logger.error(f"[CLEANUP] Could not remove work directory '{path}': {e}")
+
+
+def sweep_work_root():
+    try:
+        if os.path.isdir(WORK_ROOT):
+            shutil.rmtree(WORK_ROOT, ignore_errors=True)
+        os.makedirs(WORK_ROOT, exist_ok=True)
+    except Exception as e:
+        logger.error(f"Could not prepare work root '{WORK_ROOT}': {e}")
+
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-type", "application/json")
         self.end_headers()
+        try:
+            rss_mb = round(psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024), 1)
+        except Exception:
+            rss_mb = None
         payload = {
             "status": "shutting_down" if shutdown_event.is_set() else "running",
             "instance_id": WORKER_INSTANCE_ID,
             "current_task": current_task_id,
             "queue_size": task_queue.qsize(),
             "queued_task_ids": list(queued_task_ids),
+            "rss_mb": rss_mb,
         }
         self.wfile.write(json.dumps(payload).encode())
 
@@ -929,24 +1069,31 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, *args):
-        pass  # silence default HTTP access logging
+        pass
 
 
 def run_health_server():
     try:
-        server = HTTPServer(("0.0.0.0", 8080), HealthHandler)
-        logger.info("HTTP health check server started on port 8080.")
+        server = HTTPServer(("0.0.0.0", HEALTH_PORT), HealthHandler)
+        logger.info(f"HTTP health check server started on port {HEALTH_PORT}.")
         server.serve_forever()
     except Exception as e:
         logger.error(f"HTTP server failed: {e}")
 
 
-# ===================================================================
-# ========================== QUEUE WORKER =============================
-# ===================================================================
+async def enqueue_task(item: dict) -> bool:
+    task_id = item["task_id"]
+    if shutdown_event.is_set():
+        return False
+    if task_id in queued_task_ids or task_id == current_task_id:
+        return False
+    queued_task_ids.append(task_id)
+    task_queue.put_nowait(item)
+    logger.info(f"[WORKER] Task {task_id} enqueued. Queue size: {task_queue.qsize()}")
+    return True
+
 
 async def queue_worker():
-    """Single consumer: guarantees strictly one conversion at a time."""
     global current_task_id, active_process_task
     while True:
         item = await task_queue.get()
@@ -955,11 +1102,6 @@ async def queue_worker():
         if task_id in queued_task_ids:
             queued_task_ids.remove(task_id)
         try:
-            # GRACEFUL SHUTDOWN (Feature 3): run process_task as its own
-            # tracked asyncio Task rather than a plain coroutine, so the
-            # shutdown handler can locate and AWAIT it (never cancel it)
-            # to let the currently converting/uploading file finish
-            # cleanly instead of leaving a half-uploaded, corrupted file.
             active_process_task = task_tracker.create_task(process_task(item), name=f"process_task:{task_id}")
             await active_process_task
         except asyncio.CancelledError:
@@ -970,100 +1112,226 @@ async def queue_worker():
             active_process_task = None
             current_task_id = None
             task_queue.task_done()
+            gc.collect()
+
+
+async def poll_pending_tasks():
+    while not shutdown_event.is_set():
+        try:
+            if task_queue.qsize() < 50 and get_effective_worker_channel_id() is not None:
+                docs = await asyncio.to_thread(db_find_pending_tasks, 20)
+                for doc in docs:
+                    await enqueue_task({
+                        "task_id": doc["_id"],
+                        "chat_id": get_effective_worker_channel_id(),
+                        "message_id": None,
+                        "worker_msg_id": doc.get("worker_msg_id"),
+                    })
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"[POLL] Could not poll pending tasks: {e}")
+        interval = max(5, int(config.get("poll_interval_seconds", 15) or 15))
+        try:
+            await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            pass
+
+
+def get_video_object(msg: Any) -> Any:
+    if getattr(msg, "video", None):
+        return msg.video
+    document = getattr(msg, "document", None)
+    if document and str(getattr(document, "mime_type", "") or "").startswith("video/"):
+        return document
+    if getattr(msg, "animation", None):
+        return msg.animation
+    if getattr(msg, "video_note", None):
+        return msg.video_note
+    return None
+
+
+async def ensure_task_active(task_id: str):
+    state = await asyncio.to_thread(db_get_task_status, task_id)
+    if state != STATUS_CONVERTING:
+        raise TaskAborted(state or "missing")
+
+
+async def resolve_source(item: dict, task_data: dict) -> Tuple[int, int]:
+    channel_id = get_effective_worker_channel_id()
+    chat_id = item.get("chat_id") or channel_id
+    message_id = item.get("message_id")
+    if message_id:
+        return int(chat_id), int(message_id)
+    worker_msg_id = task_data.get("worker_msg_id") or item.get("worker_msg_id")
+    if not worker_msg_id:
+        raise PermanentTaskError("Task-ID message was never registered in the worker channel.")
+    task_msg = await call_with_floodwait(app.get_messages, channel_id, int(worker_msg_id))
+    if not task_msg or getattr(task_msg, "empty", False):
+        raise PermanentTaskError("Task-ID message no longer exists in the worker channel.")
+    reply_id = getattr(task_msg, "reply_to_message_id", None)
+    if not reply_id:
+        raise PermanentTaskError("Task-ID message is not a reply to a source video.")
+    return int(channel_id), int(reply_id)
+
+
+async def download_source(task_id: str, chat_id: int, message_id: int, work_dir: str) -> str:
+    retries = max(1, int(config.get("download_retries", 3)))
+    max_source = int(config.get("limits.max_source_mb", 2000)) * 1024 * 1024
+    last_error = "Unknown error"
+    status_text = "📥 Downloading source video..."
+    for attempt in range(1, retries + 1):
+        try:
+            msg = await call_with_floodwait(app.get_messages, chat_id, message_id)
+            if not msg or getattr(msg, "empty", False):
+                raise PermanentTaskError("Source video message is missing or was deleted.")
+            media_obj = get_video_object(msg)
+            if media_obj is None:
+                raise PermanentTaskError("Source message is not a video.")
+            expected = int(getattr(media_obj, "file_size", 0) or 0)
+            if expected and expected > max_source:
+                raise PermanentTaskError("Source video exceeds the maximum allowed size.")
+            path = await call_with_floodwait(
+                app.download_media, msg,
+                file_name=work_dir.rstrip("/\\") + os.sep,
+                progress=admin_progress_callback, progress_args=(task_id, status_text),
+            )
+            if not path or not await asyncio.to_thread(os.path.isfile, path):
+                raise RuntimeError("Telegram returned no downloaded file.")
+            actual = await asyncio.to_thread(os.path.getsize, path)
+            if actual <= 0:
+                raise RuntimeError("Downloaded file is empty.")
+            if expected and actual != expected:
+                raise RuntimeError(f"Downloaded size mismatch ({actual} of {expected} bytes).")
+            return path
+        except PermanentTaskError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"
+            logger.warning(f"[{task_id}] Download attempt {attempt}/{retries} failed: {last_error}")
+            await cleanup_work_dir(work_dir)
+            await asyncio.to_thread(os.makedirs, work_dir, exist_ok=True)
+            if attempt < retries:
+                await asyncio.sleep(3 * attempt)
+    raise RuntimeError(f"Download failed after {retries} attempts: {last_error}")
+
+
+async def upload_result(task_id: str, video_path: str, meta: dict):
+    channel_id = get_effective_worker_channel_id()
+    was_converted = bool(meta.get("was_converted"))
+    send_kwargs: Dict[str, Any] = {"supports_streaming": True}
+    if meta.get("duration"):
+        send_kwargs["duration"] = int(round(meta["duration"]))
+    if meta.get("width"):
+        send_kwargs["width"] = int(meta["width"])
+    if meta.get("height"):
+        send_kwargs["height"] = int(meta["height"])
+
+    sent = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, 4):
+        await ensure_task_active(task_id)
+        try:
+            sent = await call_with_floodwait(
+                app.send_video, channel_id, video_path,
+                progress=admin_progress_callback,
+                progress_args=(task_id, "📤 Uploading back to channel..."),
+                **send_kwargs,
+            )
+            break
+        except RPCError as e:
+            logger.warning(f"[UPLOAD] Attempt {attempt} failed for {task_id}: {e}")
+            last_exc = e
+            await asyncio.sleep(2 * attempt)
+    if sent is None:
+        raise RuntimeError(f"Upload failed after 3 attempts: {last_exc}")
+
+    sent_id = int(sent.id)
+    recorded = await asyncio.to_thread(db_mark_converted, task_id, sent_id, was_converted)
+    if not recorded:
+        try:
+            await call_with_floodwait(app.delete_messages, channel_id, sent_id)
+        except Exception as e:
+            logger.warning(f"[UPLOAD] Could not delete orphaned result {sent_id} for {task_id}: {e}")
+        raise TaskAborted("changed state during upload")
+
+    done_error: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            await call_with_floodwait(
+                app.send_message, channel_id, done_text(task_id), reply_to_message_id=sent_id
+            )
+            return
+        except Exception as e:
+            done_error = e
+            logger.warning(f"[UPLOAD] done reply attempt {attempt} failed for {task_id}: {e}")
+            await asyncio.sleep(2 * attempt)
+    logger.error(
+        f"[UPLOAD] Could not send done reply for {task_id} ({done_error}). "
+        "Result is recorded in the database; the Main Bot falls back to it."
+    )
 
 
 async def process_task(item: dict):
     task_id = item["task_id"]
-    chat_id = item["chat_id"]
-    message_id = item["message_id"]
-    media_group_id = item.get("media_group_id")
 
     task_data = await asyncio.to_thread(db_claim_task, task_id)
     if not task_data:
-        logger.warning(f"[WORKER] Task {task_id} could not be claimed (already taken or not pending). Skipping.")
+        logger.warning(f"[WORKER] Task {task_id} could not be claimed (already taken, cancelled, expired or not pending). Skipping.")
         return
 
     user_id = task_data.get("user_id", "Unknown")
     task_start_times[task_id] = time.time()
+    work_dir = os.path.join(WORK_ROOT, task_id)
+    heartbeat_task = None
+    stop_heartbeat = asyncio.Event()
 
     async def status(text: str, edit: bool = True):
         await send_admin_status(task_id, f"👤 **Task:** `{task_id}`\n**User:** `{user_id}`\n**Status:** {text}", edit=edit)
 
-    await status("📥 Downloading...", edit=False)
-
     try:
-        if media_group_id:
-            media_messages = await call_with_floodwait(app.get_media_group, chat_id, message_id)
-        else:
-            single = await call_with_floodwait(app.get_messages, chat_id, message_id)
-            media_messages = [single] if single else []
-    except Exception as e:
-        logger.error(f"[WORKER] Could not fetch media for {task_id}: {e}")
-        media_messages = []
+        await status("📥 Downloading...", edit=False)
+        await asyncio.to_thread(os.makedirs, work_dir, exist_ok=True)
 
-    if not media_messages:
-        await asyncio.to_thread(db_update_task, task_id, status=STATUS_FAILED, fail_reason="Could not retrieve source media from Telegram.")
-        await status("❌ Failed — source media unavailable.")
-        return
+        chat_id, message_id = await resolve_source(item, task_data)
+        download_path = await download_source(task_id, chat_id, message_id, work_dir)
+        await ensure_task_active(task_id)
 
-    files_to_clean: List[str] = []
-    converted_paths: List[str] = []
-    heartbeat_task = None
-    stop_heartbeat = asyncio.Event()
-
-    try:
-        for i, media_msg in enumerate(media_messages):
-            is_video_file = bool(media_msg.video) or (media_msg.document and "video" in (media_msg.document.mime_type or ""))
-
-            dl_status = f"📥 Downloading file {i + 1}/{len(media_messages)}..."
-            await status(dl_status)
-            download_path = await call_with_floodwait(
-                app.download_media,
-                media_msg, progress=admin_progress_callback, progress_args=(task_id, dl_status)
+        conv_status = "⚙️ Converting..."
+        await status(conv_status)
+        stop_heartbeat.clear()
+        heartbeat_task = task_tracker.create_task(
+            update_conversion_heartbeat(task_id, conv_status, stop_heartbeat)
+        )
+        try:
+            converted_path, meta = await process_video_with_retry(
+                download_path, task_id, lambda t: status(t)
             )
-            files_to_clean.append(download_path)
+        finally:
+            stop_heartbeat.set()
 
-            if is_video_file:
-                conv_status = f"⚙️ Converting file {i + 1}/{len(media_messages)}..."
-                await status(conv_status)
-                stop_heartbeat.clear()
-                heartbeat_task = task_tracker.create_task(
-                    update_conversion_heartbeat(task_id, conv_status, stop_heartbeat)
-                )
-                try:
-                    converted_path = await process_video_with_retry(
-                        download_path, task_id, lambda t: status(t)
-                    )
-                finally:
-                    stop_heartbeat.set()
-                converted_paths.append(converted_path)
-                files_to_clean.append(converted_path)
-            else:
-                converted_paths.append(download_path)
-
+        await ensure_task_active(task_id)
         await status("📤 Uploading back to channel...")
-        await upload_result(task_id, converted_paths)
+        await upload_result(task_id, converted_path, meta)
 
-        # BUG FIX (Database Status Race Condition): do NOT set the task
-        # status here. The Main Bot's handlers.py owns the transition to
-        # STATUS_CONVERTED — it flips it once it sees the "done_<task_id>"
-        # reply this worker just posted to the channel. If we also write
-        # STATUS_CONVERTED here, we race the Main Bot and can overwrite
-        # a status it hasn't processed yet, which makes the automation
-        # script think the task vanished and time out. We only record a
-        # non-authoritative timestamp for our own diagnostics.
-        await asyncio.to_thread(db_update_task, task_id, worker_finished_at=datetime.now(timezone.utc))
         elapsed = time.time() - task_start_times.get(task_id, time.time())
         await status(f"✔️ Finished in {elapsed:.1f}s.")
         logger.info(f"[WORKER] Task {task_id} completed in {elapsed:.1f}s.")
 
+    except TaskAborted as e:
+        logger.warning(f"[WORKER] Task {task_id} aborted: task is '{e}'.")
+        await status(f"⛔ Aborted — task is `{e}`.")
+
+    except asyncio.CancelledError:
+        await asyncio.to_thread(db_fail_task, task_id, "Worker shut down while converting.")
+        raise
+
     except Exception as e:
         reason = str(e) if isinstance(e, RuntimeError) else diagnose_ffmpeg_error(str(e))
-        logger.error(f"[WORKER] Task {task_id} failed: {reason}", exc_info=True)
-        await asyncio.to_thread(
-            db_update_task, task_id, status=STATUS_FAILED, fail_reason=reason,
-            retry_count=int(config.get("max_retries", 3)),
-        )
+        logger.error(f"[WORKER] Task {task_id} failed: {reason}", exc_info=not isinstance(e, PermanentTaskError))
+        await asyncio.to_thread(db_fail_task, task_id, reason)
         await status(f"❌ Failed.\n**Reason:** `{reason}`")
 
     finally:
@@ -1075,113 +1343,62 @@ async def process_task(item: dict):
                 heartbeat_task.cancel()
             except Exception:
                 pass
-        # Strict immediate cleanup — no delayed scheduling.
-        await cleanup_temp_files(files_to_clean)
+        await cleanup_work_dir(work_dir)
         task_start_times.pop(task_id, None)
-        # MEMORY LEAK FIX: admin_progress_messages accumulated one entry
-        # per admin per task forever, since nothing ever popped them once
-        # a task finished. Clear this task's entries now that it's done.
         for admin_id in config.admin_ids:
             admin_progress_messages.pop(f"{admin_id}:{task_id}", None)
-
-
-async def upload_result(task_id: str, converted_paths: List[str]):
-    channel_id = get_effective_worker_channel_id()
-    last_exc = None
-    for attempt in range(1, 4):
+        for key in [k for k in progress_marks if k.startswith(f"{task_id}|")]:
+            progress_marks.pop(key, None)
+        item.clear()
+        gc.collect()
         try:
-            if len(converted_paths) > 1:
-                media_group = [
-                    InputMediaVideo(p) if p.endswith((".mp4", ".mov", ".mkv")) else InputMediaPhoto(p)
-                    for p in converted_paths
-                ]
-                sent = await call_with_floodwait(app.send_media_group, channel_id, media_group)
-                await call_with_floodwait(
-                    app.send_message, channel_id, f"done_{task_id}", reply_to_message_id=sent[-1].id
-                )
-            else:
-                path = converted_paths[0]
-                if path.endswith((".mp4", ".mov", ".mkv")):
-                    sent = await call_with_floodwait(app.send_video, channel_id, path)
-                else:
-                    sent = await call_with_floodwait(app.send_photo, channel_id, path)
-                await call_with_floodwait(
-                    app.send_message, channel_id, f"done_{task_id}", reply_to_message_id=sent.id
-                )
-            return
-        except RPCError as e:
-            logger.warning(f"[UPLOAD] Attempt {attempt} failed for {task_id}: {e}")
-            last_exc = e
-            await asyncio.sleep(2 * attempt)
-    raise RuntimeError(f"Upload failed after 3 attempts: {last_exc}")
+            rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+            logger.info(f"[MEMORY] RSS after task {task_id}: {rss_mb:.1f} MB")
+        except Exception:
+            pass
 
-
-# ===================================================================
-# ==================== NEW FEATURE #3: STUCK-TASK ======================
-# ==================== SELF-HEALING ON STARTUP    ======================
-# ===================================================================
-# Why: your bot has already lost its environment once on a redeploy.
-# The same class of event (host restart, OOM-kill, crash) can happen
-# again mid-conversion, leaving a task permanently stuck in
-# "converting" — the Main Bot would wait forever for a `done_` reply
-# that will never come. On every startup, the worker now scans for any
-# task left in "converting" past a safety window and automatically
-# fails it with a clear, honest reason so the Main Bot (and you) know
-# to resubmit it, instead of it silently vanishing into limbo.
 
 async def recover_stuck_tasks():
-    stuck = await asyncio.to_thread(db_find_stuck_tasks, 10)
+    minutes = max(5, int(config.get("stuck_task_minutes", 30) or 30))
+    stuck = await asyncio.to_thread(db_find_stuck_tasks, minutes)
     if not stuck:
         return
     logger.warning(f"[RECOVERY] Found {len(stuck)} stuck task(s) from a previous run.")
+    failed_ids: List[str] = []
     for task in stuck:
         task_id = task["_id"]
-        await asyncio.to_thread(
-            db_update_task, task_id, status=STATUS_FAILED,
-            fail_reason="Worker process restarted while this task was converting. Please resubmit.",
-        )
-        logger.warning(f"[RECOVERY] Marked stuck task {task_id} as failed.")
+        if await asyncio.to_thread(
+            db_fail_task, task_id,
+            "Worker process restarted while this task was converting. Please resubmit.",
+        ):
+            failed_ids.append(task_id)
+            logger.warning(f"[RECOVERY] Marked stuck task {task_id} as failed.")
+    if not failed_ids:
+        return
     for admin_id in config.admin_ids:
         try:
-            ids = ", ".join(t["_id"] for t in stuck)
+            ids = ", ".join(failed_ids)
             await app.send_message(
                 admin_id,
-                f"⚠️ **Recovered {len(stuck)} stuck task(s) after restart**\n`{ids}`\nThey were marked as failed — please resubmit if still needed.",
+                f"⚠️ **Recovered {len(failed_ids)} stuck task(s) after restart**\n`{ids}`\nThey were marked as failed — please resubmit if still needed.",
             )
         except Exception:
             pass
 
 
-# ===================================================================
-# ========================= TELEGRAM HANDLERS ==========================
-# ===================================================================
-
 @app.on_message(filters.text & worker_task_filter & has_reply)
 async def receive_task_handler(client, message: Message):
-    """The Worker Channel receives a plain-text task_id reply — enqueue it."""
-    task_id = message.text.strip()
-    if not task_id or task_id.startswith("done_"):
+    task_id = parse_task_id(message.text)
+    if not task_id:
         return
 
     if shutdown_event.is_set():
         logger.warning(f"[WORKER] Shutting down — refusing to enqueue new task {task_id}. It stays pending for the next run.")
         return
 
-    # BUG FIX (Pyrogram Channel Reply Bug): in channels, Telegram often
-    # sends `reply_to_message_id` without the full `reply_to_message`
-    # object attached. We already know it's a reply (has_reply passed),
-    # so if the object wasn't inlined, fetch it explicitly instead of
-    # silently dropping the task.
-    replied = message.reply_to_message
-    if replied is None or getattr(replied, "empty", False):
-        try:
-            replied = await call_with_floodwait(client.get_messages, message.chat.id, message.reply_to_message_id)
-        except Exception as e:
-            logger.error(f"[WORKER] Task ID '{task_id}': could not fetch replied-to message {message.reply_to_message_id}: {e}")
-            return
-
-    if replied is None or getattr(replied, "empty", False):
-        logger.error(f"[WORKER] Task ID '{task_id}': replied-to message {message.reply_to_message_id} could not be resolved — ignoring.")
+    source_message_id = getattr(message, "reply_to_message_id", None)
+    if not source_message_id:
+        logger.error(f"[WORKER] Task ID '{task_id}' is not a reply to a source video — ignoring.")
         return
 
     task_data = await asyncio.to_thread(db_get_task, task_id)
@@ -1192,17 +1409,13 @@ async def receive_task_handler(client, message: Message):
         logger.warning(f"[WORKER] Task {task_id} is not pending (status={task_data.get('status')}). Skipping enqueue.")
         return
 
-    await task_queue.put({
+    await enqueue_task({
         "task_id": task_id,
-        "chat_id": replied.chat.id,
-        "message_id": replied.id,
-        "media_group_id": replied.media_group_id,
+        "chat_id": message.chat.id,
+        "message_id": int(source_message_id),
+        "worker_msg_id": message.id,
     })
-    queued_task_ids.append(task_id)
-    logger.info(f"[WORKER] Task {task_id} enqueued. Queue size: {task_queue.qsize()}")
 
-
-# ------------------------- Admin Panel: /start ------------------------
 
 def main_menu_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
@@ -1250,6 +1463,7 @@ async def help_cmd(_, message: Message):
         "`/clearqueue` — drop all pending queued tasks\n\n"
         "_Examples:_\n"
         "`/setconfig ffmpeg.base_crf 22`\n"
+        "`/setconfig ffmpeg.threads 1`\n"
         "`/setconfig watermark.position top_left`\n"
         "`/setconfig max_retries 5`"
     )
@@ -1269,7 +1483,9 @@ async def build_stats_text() -> str:
         f"⏳ Pending: `{db_stats.get(STATUS_PENDING, 0)}`\n"
         f"⚙️ Converting: `{db_stats.get(STATUS_CONVERTING, 0)}`\n"
         f"✅ Converted: `{db_stats.get(STATUS_CONVERTED, 0)}`\n"
-        f"❌ Failed: `{db_stats.get(STATUS_FAILED, 0)}`\n\n"
+        f"📦 Ready: `{db_stats.get(STATUS_READY, 0)}`\n"
+        f"❌ Failed: `{db_stats.get(STATUS_FAILED, 0)}`\n"
+        f"🚫 Cancelled: `{db_stats.get(STATUS_CANCELLED, 0)}` | ⌛ Expired: `{db_stats.get(STATUS_EXPIRED, 0)}`\n\n"
         f"**System**\n"
         f"CPU: `{cpu}%` | RAM: `{mem.percent}%`\n"
         f"HW encoders: `{', '.join(l for _, l in _available_hw_encoders) or 'none (software only)'}`"
@@ -1280,10 +1496,6 @@ async def build_stats_text() -> str:
 async def stats_cmd(_, message: Message):
     await message.reply(await build_stats_text())
 
-
-# ===================================================================
-# ================ NEW FEATURE #2: DETAILED ACTIVE QUEUE =============
-# ===================================================================
 
 def _fmt_id_list(ids: List[str]) -> str:
     if not ids:
@@ -1320,10 +1532,12 @@ def build_settings_text() -> str:
         f"Admins: `{config.admin_ids}`\n"
         f"Worker channel: `{get_effective_worker_channel_id()}`\n"
         f"Log channel: `{config.log_channel_id}`\n"
-        f"Max retries: `{config.get('max_retries')}`\n\n"
+        f"Max retries: `{config.get('max_retries')}`\n"
+        f"Poll interval: `{config.get('poll_interval_seconds')}s`\n\n"
         f"**FFmpeg**\n"
         f"HW accel: `{fcfg.get('hwaccel_enabled')}` | Preset: `{fcfg.get('preset')}`\n"
-        f"Base CRF: `{fcfg.get('base_crf')}` | Adaptive CRF: `{fcfg.get('adaptive_crf')}`\n\n"
+        f"Base CRF: `{fcfg.get('base_crf')}` | Adaptive CRF: `{fcfg.get('adaptive_crf')}`\n"
+        f"Max width: `{fcfg.get('max_width')}` | Threads: `{fcfg.get('threads')}`\n\n"
         f"**Watermark**\n"
         f"Enabled: `{wcfg.get('enabled')}` | Type: `{wcfg.get('type')}`\n"
         f"Position: `{wcfg.get('position')}` | Opacity: `{wcfg.get('opacity')}`\n\n"
@@ -1395,18 +1609,8 @@ async def removeadmin_cmd(_, message: Message):
     await message.reply(f"✅ `{rem_id}` removed from admins.")
 
 
-# ===================================================================
-# ==================== NEW FEATURE #1: LIVE CHANNEL UPDATER ==========
-# ===================================================================
-
 @app.on_message(filters.command("setchannel") & admin_only)
 async def setchannel_cmd(_, message: Message):
-    """
-    /setchannel -100xxxxxxxxxx — updates worker_channel_id in MongoDB
-    AND the in-memory ConfigManager cache in the same call (config.set
-    writes both), so the new channel takes effect on the very next
-    incoming message — no restart required.
-    """
     parts = message.text.split()
     if len(parts) != 2:
         await message.reply("Usage: `/setchannel -100xxxxxxxxxx`")
@@ -1437,16 +1641,10 @@ async def watermark_cmd(_, message: Message):
         await message.reply(
             "Usage: `/watermark on|off`\n"
             "For detailed changes use `/setconfig watermark.<field> <value>`\n"
-            "Fields: `type` (text/image), `text`, `image_path`, `position` "
+            "Fields: `type` (text/image), `text`, `image_path`, `font_path`, `position` "
             "(top_left/top_right/bottom_left/bottom_right/center), `opacity` (0-1), "
             "`scale`, `margin`."
         )
-
-
-@app.on_message(filters.command("clearqueue") & admin_only)
-async def clearqueue_cmd(_, message: Message):
-    n = await drain_queue()
-    await message.reply(f"🗑️ Cleared `{n}` pending task(s) from the queue.")
 
 
 async def drain_queue() -> int:
@@ -1457,14 +1655,17 @@ async def drain_queue() -> int:
             task_queue.task_done()
             if item["task_id"] in queued_task_ids:
                 queued_task_ids.remove(item["task_id"])
-            await asyncio.to_thread(
-                db_update_task, item["task_id"], status=STATUS_FAILED,
-                fail_reason="Cleared from queue by admin.",
-            )
+            await asyncio.to_thread(db_fail_task, item["task_id"], "Cleared from queue by admin.")
             count += 1
         except asyncio.QueueEmpty:
             break
     return count
+
+
+@app.on_message(filters.command("clearqueue") & admin_only)
+async def clearqueue_cmd(_, message: Message):
+    n = await drain_queue()
+    await message.reply(f"🗑️ Cleared `{n}` pending task(s) from the queue.")
 
 
 @app.on_message(filters.command("restart") & admin_only)
@@ -1474,8 +1675,6 @@ async def restart_cmd(_, message: Message):
     await send_admin_status("WORKER_RESTART", "🛠 Worker restart requested by admin. Shutting down.", edit=False)
     sys.exit(0)
 
-
-# ------------------------- Callback query dispatch ------------------------
 
 @app.on_callback_query()
 async def callback_dispatch(_, cq: CallbackQuery):
@@ -1553,10 +1752,6 @@ async def callback_dispatch(_, cq: CallbackQuery):
         await cq.answer("Something went wrong.", show_alert=True)
 
 
-# ===================================================================
-# ============================ STARTUP ================================
-# ===================================================================
-
 async def start_bot():
     global mongo, db, valid_log_channel
 
@@ -1579,6 +1774,7 @@ async def start_bot():
         )
         sys.exit(1)
 
+    await asyncio.to_thread(sweep_work_root)
     await asyncio.to_thread(detect_hwaccel_encoders)
 
     threading.Thread(target=run_health_server, daemon=True).start()
@@ -1588,14 +1784,9 @@ async def start_bot():
 
     await recover_stuck_tasks()
 
-    # Start the single FIFO queue consumer.
     task_tracker.create_task(queue_worker(), name="queue_worker")
+    task_tracker.create_task(poll_pending_tasks(), name="task_poller")
 
-    # NEW FEATURE #3: Graceful Shutdown Handler. Register our own
-    # SIGINT/SIGTERM handlers instead of relying purely on Pyrogram's
-    # idle(), so that when the host restarts/redeploys us mid-conversion
-    # we let the in-flight upload finish instead of killing it and
-    # leaving a corrupted/partial file behind.
     loop = asyncio.get_running_loop()
 
     def _request_shutdown(sig_name: str):
@@ -1608,7 +1799,6 @@ async def start_bot():
         try:
             loop.add_signal_handler(sig, _request_shutdown, sig.name)
         except (NotImplementedError, RuntimeError):
-            # Some platforms (notably Windows) don't support add_signal_handler.
             signal.signal(sig, lambda *_a, _s=sig: _request_shutdown(_s.name))
 
     logger.info(f"Worker listening on channel {get_effective_worker_channel_id()}.")
@@ -1631,9 +1821,6 @@ async def start_bot():
     await shutdown_event.wait()
 
     logger.info("[SHUTDOWN] Signal acknowledged. Refusing new tasks; waiting for the active task to finish...")
-    # Give the currently converting/uploading task (if any) room to finish
-    # cleanly. process_task() itself still enforces its own ffmpeg/upload
-    # timeouts, so this can't hang forever — it's bounded by those.
     active = active_process_task
     if active is not None and not active.done():
         try:
